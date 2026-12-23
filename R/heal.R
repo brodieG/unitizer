@@ -20,6 +20,77 @@
 
 NULL
 
+# Copy Bindings Between Environments Safely
+#
+# Handles active bindings without triggering setter functions and catches errors
+# from explosive bindings (e.g. active bindings or promises that signal errors).
+#
+# @keywords internal
+
+copy_env_bindings <- function(
+  names, src.env, dst.env, overwrite=TRUE, preserve.active=FALSE,
+  warn.on.error=FALSE
+) {
+  has.abf <- exists(
+    "activeBindingFunction", envir=.BaseNamespaceEnv, inherits=FALSE
+  )
+  for(z in names) {
+    dst.has <- exists(z, envir=dst.env, inherits=FALSE)
+    if(!overwrite && dst.has) next
+
+    err <- NULL
+    if(preserve.active && bindingIsActive(z, src.env) && has.abf) {
+      fn <- tryCatch(
+        activeBindingFunction(z, src.env),
+        error=function(e) { err <<- e; NULL }
+      )
+      if(is.null(err)) {
+        tryCatch(
+          {
+            if(dst.has) rm(list=z, envir=dst.env)
+            makeActiveBinding(z, fn, dst.env)
+          },
+          error=function(e) { err <<- e; NULL }
+        )
+      }
+    } else {
+      val <- tryCatch(
+        withCallingHandlers(
+          get(z, envir=src.env, inherits=FALSE),
+          warning=function(w) {
+            if(
+              !warn.on.error &&
+              grepl("restarting interrupted promise evaluation", conditionMessage(w))
+            ) invokeRestart("muffleWarning")
+          }
+        ),
+        error=function(e) { err <<- e; NULL }
+      )
+      if(is.null(err)) {
+        tryCatch(
+          {
+            if(dst.has) rm(list=z, envir=dst.env)
+            assign(z, val, envir=dst.env)
+          },
+          error=function(e) { err <<- e; NULL }
+        )
+      } else if(!warn.on.error) {
+        err.val <- structure(
+          list(conditionMessage(err)), class="unitizer_binding_error"
+        )
+        if(dst.has) rm(list=z, envir=dst.env)
+        assign(z, err.val, envir=dst.env)
+        err <- NULL
+      }
+    }
+    if(!is.null(err) && warn.on.error) {
+      warning(
+        "Unable to copy binding `", z, "` when healing environments: ",
+        conditionMessage(err)
+      )
+    }
+  }
+}
 setGeneric("healEnvs", function(x, y,...) standardGeneric("healEnvs"))
 
 #' Fix Environment Ancestries
@@ -147,15 +218,19 @@ setMethod("healEnvs", c("unitizerItems", "unitizer"),
         # though in theory there should be none unless user specifically
         # assigned objects during a test, which is not default behavior
 
-        for(j in (gaps[[i]] + 1L):-1L) {
+        target.env <- x[items.new.select][[i.org]]@env
+        seen.envs <- list(target.env)
+        for(j in -1L:(gaps[[i]] + 1L)) {
           # assumes continuous ids in items.new
           interim.env <- y@items.new[[items.new.idx[[i.org]] + j]]@env
-          interim.names <- ls(envir=interim.env, all.names=T)
-          lapply(
-            interim.names,
-            function(z)
-              assign(z, get(z, interim.env), x[items.new.select][[i.org]]@env)
-        ) }
+          if(any(vapply(seen.envs, identical, logical(1L), interim.env))) next
+          seen.envs <- c(seen.envs, list(interim.env))
+          interim.names <- ls(envir=interim.env, all.names=TRUE)
+          copy_env_bindings(
+            interim.names, interim.env, target.env, overwrite=FALSE,
+            preserve.active=TRUE, warn.on.error=TRUE
+          )
+        }
         # no need to run updateLs() as that is done on addition to unitizer
         if(identical(x[items.new.select][[i.org]]@env, item.env)) {
           # This should only happen when an ignored test just before an actual
@@ -418,9 +493,9 @@ setMethod("updateLs", "unitizerItem",
       # we can cheat for comparison purposes by putting those objects in the
       # "new" environment so they look like they exist there
 
-      lapply(
-        ls(envir=x@env, all.names=TRUE),
-        function(y) assign(y, get(y, x@env), new.env.store)
+      copy_env_bindings(
+        ls(envir=x@env, all.names=TRUE), ref.env.store, new.env.store,
+        overwrite=TRUE, preserve.active=FALSE, warn.on.error=FALSE
       )
       ref.ls <- ls(envir=ref.env.store, all.names=TRUE)
       if(nrow(x@ls)) {
