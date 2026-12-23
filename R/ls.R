@@ -125,8 +125,10 @@ run_ls <- function(env, stop.env, all.names, pattern, store.env=NULL) {
     ls.res <-
       c(ls.res, ls(envir=env.list[[i]], all.names=all.names, pattern=pattern))
     if(!is.null(store.env)) {
-      for(j in seq_along(ls.res))
-        assign(ls.res[[j]], get(ls.res[[j]], envir=env.list[[i]]), store.env)
+      copy_env_bindings(
+        ls.res, env.list[[i]], store.env, overwrite=TRUE,
+        preserve.active=FALSE, warn.on.error=FALSE
+      )
       ls.res <- character()
   } }
   if(is.null(store.env)) sort(unique(ls.res)) else store.env
